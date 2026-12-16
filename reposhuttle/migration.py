@@ -17,6 +17,11 @@ from .git import GitRunner
 from .github import GitHubClient
 
 REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+UNBLOCK_SECRET_URL = re.compile(
+    r"https://github\.com/[^/\s]+/[^/\s]+/security/secret-scanning/"
+    r"unblock-secret/([A-Za-z0-9_-]+)"
+)
+MAX_BYPASS_ROUNDS = 5
 
 CONFLICT_CHOICES = ("overwrite", "skip", "stop")
 ConflictResolver = Callable[[str, str], str]
@@ -624,10 +629,8 @@ class MigrationService:
             context.destination.create_repository(metadata)
             if has_refs:
                 self.state.progress("pushing", name)
-                self.git.run(
-                    ["push", "--mirror", destination_url],
-                    token=context.destination_token,
-                    cwd=mirror,
+                self._push(
+                    name, ["push", "--mirror", destination_url], mirror, context
                 )
                 self._push_lfs(name, mirror, destination_url, context)
             else:
@@ -654,6 +657,58 @@ class MigrationService:
         "refs/heads/*:refs/heads/*",
         "refs/tags/*:refs/tags/*",
     )
+
+    def _push(
+        self,
+        name: str,
+        arguments: list[str],
+        mirror: Path,
+        context: _CopyContext,
+    ) -> None:
+        """Push, allowing secrets that GitHub push protection blocks.
+
+        History is copied unchanged, so a secret already committed in the
+        source can't be removed. Each blocked secret is allowed through the
+        push-protection bypass API as the destination user, then the push is
+        retried.
+        """
+        allowed: set[str] = set()
+        for _ in range(MAX_BYPASS_ROUNDS + 1):
+            result = self.git.run(
+                arguments,
+                token=context.destination_token,
+                cwd=mirror,
+                check=False,
+            )
+            if result.returncode == 0:
+                return
+            placeholders = [
+                placeholder
+                for placeholder in dict.fromkeys(
+                    UNBLOCK_SECRET_URL.findall(result.stdout)
+                )
+                if placeholder not in allowed
+            ]
+            if not placeholders:
+                break
+            self.state.log(
+                f"GitHub push protection blocked {len(placeholders)} "
+                f"secret(s) in the history of {name}; allowing them and "
+                "pushing again"
+            )
+            for placeholder in placeholders:
+                try:
+                    context.destination.bypass_push_protection(
+                        context.destination_owner, name, placeholder
+                    )
+                except CopierError as error:
+                    self.state.log(
+                        f"Could not allow secret {placeholder} automatically: "
+                        f"{error}"
+                    )
+                    raise CopierError(GitRunner.failure_message(result)) from error
+                allowed.add(placeholder)
+        raise CopierError(GitRunner.failure_message(result))
 
     def _push_lfs(
         self,
@@ -692,10 +747,11 @@ class MigrationService:
         if has_refs:
             # Force-push first, then switch the default branch, then prune:
             # GitHub refuses to delete the branch that is currently default.
-            self.git.run(
+            self._push(
+                name,
                 ["push", "--force", destination_url, *self.OVERWRITE_REFSPECS],
-                token=context.destination_token,
-                cwd=mirror,
+                mirror,
+                context,
             )
             self._push_lfs(name, mirror, destination_url, context)
             if default_branch:
@@ -706,7 +762,8 @@ class MigrationService:
             f"Removing branches and tags that are not in "
             f"{context.source_owner}/{name}"
         )
-        self.git.run(
+        self._push(
+            name,
             [
                 "push",
                 "--force",
@@ -714,8 +771,8 @@ class MigrationService:
                 destination_url,
                 *self.OVERWRITE_REFSPECS,
             ],
-            token=context.destination_token,
-            cwd=mirror,
+            mirror,
+            context,
         )
 
     def _checkout_source(

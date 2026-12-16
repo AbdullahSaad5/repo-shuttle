@@ -151,7 +151,8 @@ without `--overwrite`, a differing destination is reported as failed.
 If one repository fails (preflight, push, LFS, or verification), it is skipped
 and the run continues with the rest. The run ends as **completed with errors**
 and lists every failed repository with its reason, so you can fix them and
-run again. Repositories that already match are skipped on the rerun.
+run again. If GitHub push protection blocks a secret already in the source's
+history, RepoShuttle allows it through GitHub's bypass API and pushes again. Repositories that already match are skipped on the rerun.
 
 The UI never returns saved token values to the browser. Password fields are
 cleared after the job begins. When a working folder is selected, RepoShuttle

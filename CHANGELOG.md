@@ -20,7 +20,8 @@ All notable changes follow the principles of Keep a Changelog.
   branches or tags differ from the source, plus `--overwrite` for CLI runs
 - A repository that fails is skipped and the run continues; the run ends as
   "completed with errors" with each failure and its reason
-- Clear explanation when GitHub push protection blocks a secret in history
+- Secrets in history that GitHub push protection blocks are allowed through
+  the bypass API and the push is retried; a clear hint if that is refused
 
 ### Changed
 

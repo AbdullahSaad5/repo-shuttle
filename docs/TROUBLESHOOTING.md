@@ -47,7 +47,13 @@ for the copy, or skip that repository.
 
 GitHub push protection found a credential, such as a cloud service-account
 key, somewhere in the repository's history. RepoShuttle copies history
-unchanged, so it can't drop the secret. Do one of these, then run again:
+unchanged, so it can't drop the secret. Instead it allows each blocked secret
+through GitHub's push-protection bypass API (reason `will_fix_later`, as the
+destination user) and pushes again. This needs only the destination token's
+Contents write permission.
+
+If that automatic bypass is refused, the repository is skipped and the log
+says so. Do one of these, then run again:
 
 - Open each `unblock-secret` link from the log while signed into the
   destination account and allow the secret.

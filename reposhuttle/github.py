@@ -195,6 +195,18 @@ class GitHubClient:
             "GitHub can report missing token permissions as 404 Not Found."
         )
 
+    def bypass_push_protection(
+        self, owner: str, name: str, placeholder_id: str
+    ) -> None:
+        """Allow one secret that push protection blocked, as the pusher."""
+        owner = urllib.parse.quote(owner, safe="")
+        name = urllib.parse.quote(name, safe="")
+        self.request(
+            "POST",
+            f"/repos/{owner}/{name}/secret-scanning/push-protection-bypasses",
+            {"reason": "will_fix_later", "placeholder_id": placeholder_id},
+        )
+
     def update_repository(self, owner: str, name: str, **updates: Any) -> None:
         owner = urllib.parse.quote(owner, safe="")
         name = urllib.parse.quote(name, safe="")

@@ -893,6 +893,86 @@ class MigrationServiceTests(unittest.TestCase):
                 for line in snapshot["logs"])
         )
 
+    PUSH_PROTECTION_OUTPUT = (
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.\n"
+        "remote:     - Push cannot contain secrets\n"
+        "remote:        https://github.com/DestinationUser/project/security/"
+        "secret-scanning/unblock-secret/3NZPnV2hQ20c30vbA1BpUsyyC5f\n"
+        "remote:        https://github.com/DestinationUser/project/security/"
+        "secret-scanning/unblock-secret/3NZPnQPvSVRtmJBe3fN96iRtIrC\n"
+        "remote:        https://github.com/DestinationUser/project/security/"
+        "secret-scanning/unblock-secret/3NZPnV2hQ20c30vbA1BpUsyyC5f\n"
+        " ! [remote rejected] main -> main (push declined due to repository "
+        "rule violations)\n"
+    )
+
+    def _push_protected_service(self, bypass_error=None):
+        source_api = mock.Mock()
+        source_api.authenticated_user.return_value = "SourceUser"
+        source_api.repository.return_value = {
+            "name": "project",
+            "visibility": "public",
+            "default_branch": "main",
+        }
+        destination_api = mock.Mock()
+        destination_api.authenticated_user.return_value = "DestinationUser"
+        destination_api.repository_exists.return_value = False
+        if bypass_error:
+            destination_api.bypass_push_protection.side_effect = bypass_error
+        pushes = []
+
+        def git_result(arguments, **_kwargs):
+            if arguments[0] == "push":
+                pushes.append(arguments)
+                if len(pushes) == 1:
+                    return mock.Mock(
+                        returncode=1, stdout=self.PUSH_PROTECTION_OUTPUT
+                    )
+                return mock.Mock(returncode=0, stdout="")
+            if arguments[0] == "show-ref":
+                return mock.Mock(returncode=0, stdout="")
+            if arguments[0] in ("for-each-ref", "ls-remote"):
+                return mock.Mock(returncode=0, stdout="abc refs/heads/main\n")
+            return mock.Mock(returncode=0, stdout="")
+
+        runner = mock.Mock()
+        runner.run.side_effect = git_result
+        state = MigrationState()
+        service = MigrationService(
+            state,
+            github_factory=mock.Mock(side_effect=[source_api, destination_api]),
+            git=runner,
+        )
+        service.execute(CopyRequest("source-token", "destination-token", "project"))
+        return state, destination_api, pushes
+
+    def test_push_protection_block_is_bypassed_and_the_push_retried(self):
+        state, destination_api, pushes = self._push_protected_service()
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "complete", snapshot["error"])
+        self.assertEqual(
+            destination_api.bypass_push_protection.call_args_list,
+            [
+                mock.call("DestinationUser", "project", "3NZPnV2hQ20c30vbA1BpUsyyC5f"),
+                mock.call("DestinationUser", "project", "3NZPnQPvSVRtmJBe3fN96iRtIrC"),
+            ],
+        )
+        self.assertEqual(len(pushes), 2)
+        self.assertEqual(pushes[0], pushes[1])
+
+    def test_failed_bypass_skips_the_repository_with_the_unblock_hint(self):
+        state, _destination_api, pushes = self._push_protected_service(
+            bypass_error=CopierError("GitHub API returned 404")
+        )
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "completed-with-errors")
+        self.assertEqual(len(pushes), 1)
+        self.assertTrue(
+            any("unblock-secret links" in line for line in snapshot["logs"])
+        )
+
     def test_dry_run_reports_drift_without_asking(self):
         state, _runner, resolver, _destination_api = (
             self._drifted_destination_service(["first"], [], dry_run=True)
@@ -930,7 +1010,7 @@ class MigrationStateTests(unittest.TestCase):
                 " ! [remote rejected] main -> main\n"
             ),
         )
-        message = GitRunner._failure_message(result)
+        message = GitRunner.failure_message(result)
         self.assertIn("push protection", message)
         self.assertIn("unblock-secret", message)
 
@@ -938,7 +1018,7 @@ class MigrationStateTests(unittest.TestCase):
             ["git"], 128, stdout="fatal: repository not found\n"
         )
         self.assertEqual(
-            GitRunner._failure_message(other),
+            GitRunner.failure_message(other),
             "Git command failed with exit code 128: fatal: repository not found",
         )
 

@@ -56,18 +56,19 @@ class GitRunner:
         for line in result.stdout.rstrip().splitlines():
             self.logger(line)
         if check and result.returncode != 0:
-            raise CopierError(self._failure_message(result))
+            raise CopierError(self.failure_message(result))
         return result
 
     @staticmethod
-    def _failure_message(result: subprocess.CompletedProcess[str]) -> str:
+    def failure_message(result: subprocess.CompletedProcess[str]) -> str:
         output = result.stdout
         if "GH013" in output and "secret" in output.lower():
             return (
                 "GitHub push protection blocked the push because this "
-                "repository's history contains a secret. Allow it with the "
-                "unblock-secret links in the log, or turn off push protection "
-                "for the destination account, then run again"
+                "repository's history contains a secret, and allowing it "
+                "automatically did not work. Open the unblock-secret links in "
+                "the log while signed into the destination account, or turn "
+                "off push protection for that account, then run again"
             )
         detail = next(
             (
