@@ -18,6 +18,9 @@ from .github import GitHubClient
 
 REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
+CONFLICT_CHOICES = ("overwrite", "skip", "stop")
+ConflictResolver = Callable[[str, str], str]
+
 
 def parse_repository_list(text: str, source_owner: str) -> list[str]:
     """Parse names, OWNER/NAME forms, and GitHub URLs without duplicates."""
@@ -66,6 +69,7 @@ class CopyRequest:
     keep_local_zip: bool = False
     working_directory: Path | None = None
     keep_working_copies: bool = False
+    overwrite_existing: bool = False
 
 
 class MigrationState:
@@ -85,7 +89,10 @@ class MigrationState:
             "error": "",
             "archive_path": "",
             "working_copies_path": "",
+            "decision": None,
         }
+        self._decided = threading.Condition(self._lock)
+        self._answer: str | None = None
 
     def begin(self, total: int, source_owner: str, destination_owner: str) -> None:
         with self._lock:
@@ -103,6 +110,7 @@ class MigrationState:
                 error="",
                 archive_path="",
                 working_copies_path="",
+                decision=None,
             )
 
     def reserve(self) -> None:
@@ -121,6 +129,7 @@ class MigrationState:
                 error="",
                 archive_path="",
                 working_copies_path="",
+                decision=None,
             )
 
     def log(self, message: str) -> None:
@@ -147,9 +156,37 @@ class MigrationState:
         with self._lock:
             self._data["working_copies_path"] = str(path)
 
+    def ask(self, repository: str, destination: str) -> str:
+        """Block the copy thread until the UI answers for one repository."""
+        with self._lock:
+            previous_phase = self._data["phase"]
+            self._answer = None
+            self._data.update(
+                phase="needs-decision",
+                current=repository,
+                decision={"repository": repository, "destination": destination},
+            )
+            self._decided.wait_for(lambda: self._answer is not None)
+            choice = self._answer
+            self._answer = None
+            self._data.update(phase=previous_phase, decision=None)
+            return choice  # type: ignore[return-value]
+
+    def answer(self, repository: str, choice: str) -> None:
+        if choice not in CONFLICT_CHOICES:
+            raise ValidationError(f"unknown choice: {choice}")
+        with self._lock:
+            pending = self._data["decision"]
+            if not pending or pending["repository"] != repository:
+                raise ValidationError(f"no question is waiting for {repository}")
+            self._answer = choice
+            self._decided.notify_all()
+
     def fail(self, message: str) -> None:
         with self._lock:
-            self._data.update(running=False, phase="failed", error=message)
+            self._data.update(
+                running=False, phase="failed", error=message, decision=None
+            )
             self._data["logs"].append(f"ERROR: {message}")
 
     def snapshot(self) -> dict[str, Any]:
@@ -177,8 +214,10 @@ class MigrationService:
         *,
         github_factory: Callable[[str], Any] = GitHubClient,
         git: GitRunner | None = None,
+        conflict_resolver: ConflictResolver | None = None,
     ):
         self.state = state
+        self.conflict_resolver = conflict_resolver
         self.github_factory = github_factory
         self.git = git or GitRunner(state.log)
 
@@ -216,26 +255,36 @@ class MigrationService:
         self.state.log(f"Destination account: {destination_owner}")
         self.state.log(f"Preflighting {len(repositories)} repositories")
 
-        metadata_by_name, repositories_to_copy, skipped = self._preflight(
-            repositories,
-            source,
-            destination,
-            source_owner,
-            destination_owner,
-            request.source_token,
-            request.destination_token,
+        metadata_by_name, repositories_to_copy, skipped, overwrites = (
+            self._preflight(
+                repositories,
+                source,
+                destination,
+                source_owner,
+                destination_owner,
+                request.source_token,
+                request.destination_token,
+                request.overwrite_existing,
+                request.dry_run,
+            )
         )
         for name in skipped:
             self.state.log(
                 f"Already current: {destination_owner}/{name}; skipping"
             )
             self.state.complete_one()
+        for name in overwrites:
+            self.state.log(
+                f"{'Would overwrite' if request.dry_run else 'Will overwrite'} "
+                f"{destination_owner}/{name}: its branches or tags differ "
+                "from the source"
+            )
         if request.dry_run:
             self.state.log("Dry run passed. No repositories were created.")
             self.state.finish("dry-run-complete")
             return
         if not repositories_to_copy:
-            self.state.log("Everything is already current. No changes were made.")
+            self.state.log("Everything is already current or skipped. No changes were made.")
             self.state.finish()
             return
 
@@ -287,6 +336,7 @@ class MigrationService:
                             metadata_by_name[name],
                             context,
                             archive,
+                            overwrites.get(name),
                         )
                         self.state.complete_one()
                 finally:
@@ -353,10 +403,27 @@ class MigrationService:
         destination_owner: str,
         source_token: str,
         destination_token: str,
-    ) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+        overwrite_existing: bool = False,
+        dry_run: bool = False,
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        list[str],
+        list[str],
+        dict[str, dict[str, Any]],
+    ]:
+        """Classify each repository as new, already current, or to overwrite.
+
+        A destination whose refs differ is overwritten when requested up
+        front, otherwise the conflict resolver is asked about it, one
+        repository at a time. Without either, the run stops. Overwrite targets
+        map to the destination's current metadata, which the copy step needs
+        (for example, to unarchive before pushing).
+        """
         metadata_by_name: dict[str, dict[str, Any]] = {}
         repositories_to_copy: list[str] = []
         skipped: list[str] = []
+        overwrites: dict[str, dict[str, Any]] = {}
+        skipped_conflicts: list[str] = []
         for name in repositories:
             try:
                 metadata_by_name[name] = source.repository(source_owner, name)
@@ -398,11 +465,41 @@ class MigrationService:
             ):
                 skipped.append(name)
                 continue
-            raise CopierError(
-                f"{destination_owner}/{name} already exists with different "
-                "branch or tag refs; refusing to overwrite it"
-            )
-        return metadata_by_name, repositories_to_copy, skipped
+            full_name = f"{destination_owner}/{name}"
+            if overwrite_existing:
+                choice = "overwrite"
+            elif self.conflict_resolver and dry_run:
+                self.state.log(
+                    f"{full_name} differs from the source; a real run will ask "
+                    "whether to overwrite or skip it"
+                )
+                skipped_conflicts.append(name)
+                continue
+            elif self.conflict_resolver:
+                self.state.log(
+                    f"{full_name} already exists with different branches or "
+                    "tags; waiting for your decision"
+                )
+                choice = self.conflict_resolver(name, full_name)
+            else:
+                raise CopierError(
+                    f"{full_name} already exists with different branch or tag "
+                    "refs; refusing to overwrite it. Rerun interactively to be "
+                    "asked, or pass --overwrite to replace its branches and tags"
+                )
+            if choice == "stop":
+                raise CopierError(f"stopped at {full_name} by request")
+            if choice == "skip":
+                self.state.log(f"Skipping {full_name}; left unchanged")
+                skipped_conflicts.append(name)
+                continue
+            if choice != "overwrite":
+                raise CopierError(f"unknown choice for {full_name}: {choice}")
+            overwrites[name] = destination.repository(destination_owner, name)
+            repositories_to_copy.append(name)
+        for _ in skipped_conflicts:
+            self.state.complete_one()
+        return metadata_by_name, repositories_to_copy, skipped, overwrites
 
     @staticmethod
     def _remote_refs(output: str) -> set[str]:
@@ -418,10 +515,12 @@ class MigrationService:
         metadata: dict[str, Any],
         context: _CopyContext,
         archive: zipfile.ZipFile | None = None,
+        existing_destination: dict[str, Any] | None = None,
     ) -> None:
         self.state.progress("cloning", name)
+        verb = "Overwriting" if existing_destination is not None else "Copying"
         self.state.log(
-            f"Copying {context.source_owner}/{name} -> "
+            f"{verb} {context.source_owner}/{name} -> "
             f"{context.destination_owner}/{name}"
         )
         mirror = context.temporary_root / f"{name}.git"
@@ -448,32 +547,37 @@ class MigrationService:
         if archive or context.working_copies_root:
             self._checkout_source(name, metadata, source_url, context, archive)
 
-        self.state.progress("creating", name)
-        context.destination.create_repository(metadata)
-        if has_refs:
-            self.state.progress("pushing", name)
-            self.git.run(
-                ["push", "--mirror", destination_url],
-                token=context.destination_token,
-                cwd=mirror,
-            )
-            self.state.progress("pushing-lfs", name)
-            self.git.run(
-                ["lfs", "push", "--all", destination_url],
-                token=context.destination_token,
-                cwd=mirror,
+        default_branch = metadata.get("default_branch")
+        if existing_destination is not None:
+            self._overwrite_refs(
+                name,
+                mirror,
+                destination_url,
+                context,
+                existing_destination,
+                has_refs,
+                default_branch,
             )
         else:
-            self.state.log(
-                f"{context.source_owner}/{name} is empty; "
-                "created an empty destination"
-            )
-
-        default_branch = metadata.get("default_branch")
-        if default_branch:
-            context.destination.update_repository(
-                context.destination_owner, name, default_branch=default_branch
-            )
+            self.state.progress("creating", name)
+            context.destination.create_repository(metadata)
+            if has_refs:
+                self.state.progress("pushing", name)
+                self.git.run(
+                    ["push", "--mirror", destination_url],
+                    token=context.destination_token,
+                    cwd=mirror,
+                )
+                self._push_lfs(name, mirror, destination_url, context)
+            else:
+                self.state.log(
+                    f"{context.source_owner}/{name} is empty; "
+                    "created an empty destination"
+                )
+            if default_branch:
+                context.destination.update_repository(
+                    context.destination_owner, name, default_branch=default_branch
+                )
         self._verify(name, mirror, destination_url, context)
         if metadata.get("archived"):
             context.destination.update_repository(
@@ -481,6 +585,76 @@ class MigrationService:
             )
         self.state.log(
             f"Verified https://github.com/{context.destination_owner}/{name}"
+        )
+
+    # Only branches and tags are replaced. A mirror push would also try to
+    # delete GitHub's read-only refs/pull/* refs on an existing repository.
+    OVERWRITE_REFSPECS = (
+        "refs/heads/*:refs/heads/*",
+        "refs/tags/*:refs/tags/*",
+    )
+
+    def _push_lfs(
+        self,
+        name: str,
+        mirror: Path,
+        destination_url: str,
+        context: _CopyContext,
+    ) -> None:
+        self.state.progress("pushing-lfs", name)
+        self.git.run(
+            ["lfs", "push", "--all", destination_url],
+            token=context.destination_token,
+            cwd=mirror,
+        )
+
+    def _overwrite_refs(
+        self,
+        name: str,
+        mirror: Path,
+        destination_url: str,
+        context: _CopyContext,
+        existing_destination: dict[str, Any],
+        has_refs: bool,
+        default_branch: str | None,
+    ) -> None:
+        """Make an existing destination's branches and tags equal the source's."""
+        if existing_destination.get("archived"):
+            self.state.log(
+                f"Unarchiving {context.destination_owner}/{name} so it can be "
+                "overwritten"
+            )
+            context.destination.update_repository(
+                context.destination_owner, name, archived=False
+            )
+        self.state.progress("pushing", name)
+        if has_refs:
+            # Force-push first, then switch the default branch, then prune:
+            # GitHub refuses to delete the branch that is currently default.
+            self.git.run(
+                ["push", "--force", destination_url, *self.OVERWRITE_REFSPECS],
+                token=context.destination_token,
+                cwd=mirror,
+            )
+            self._push_lfs(name, mirror, destination_url, context)
+            if default_branch:
+                context.destination.update_repository(
+                    context.destination_owner, name, default_branch=default_branch
+                )
+        self.state.log(
+            f"Removing branches and tags that are not in "
+            f"{context.source_owner}/{name}"
+        )
+        self.git.run(
+            [
+                "push",
+                "--force",
+                "--prune",
+                destination_url,
+                *self.OVERWRITE_REFSPECS,
+            ],
+            token=context.destination_token,
+            cwd=mirror,
         )
 
     def _checkout_source(

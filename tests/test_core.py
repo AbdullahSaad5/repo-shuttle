@@ -42,6 +42,10 @@ class WebInterfaceContractTests(unittest.TestCase):
             "dryRun",
             "keepLocalZip",
             "keepWorkingCopies",
+            "decisionPanel",
+            "decisionOverwrite",
+            "decisionSkip",
+            "decisionStop",
             "workingDirectory",
             "browseDirectoryButton",
             "startButton",
@@ -715,6 +719,132 @@ class MigrationServiceTests(unittest.TestCase):
         destination_api.create_repository.assert_not_called()
 
 
+    def _drifted_destination_service(self, names, choices, *, dry_run=False):
+        source_api = mock.Mock()
+        source_api.authenticated_user.return_value = "SourceUser"
+        source_api.repository.side_effect = lambda _owner, name: {
+            "name": name,
+            "visibility": "private",
+            "default_branch": "main",
+        }
+        destination_api = mock.Mock()
+        destination_api.authenticated_user.return_value = "DestinationUser"
+        destination_api.repository_exists.return_value = True
+        destination_api.repository.return_value = {"archived": True}
+
+        def git_result(arguments, **_kwargs):
+            if arguments[0] == "ls-remote":
+                owner_is_source = "SourceUser" in arguments[2]
+                pushed = any(
+                    call.args[0][:3] == ["push", "--force", "--prune"]
+                    and call.args[0][3] == arguments[2]
+                    for call in runner.run.call_args_list
+                )
+                sha = "aaa" if owner_is_source or pushed else "bbb"
+                return mock.Mock(returncode=0, stdout=f"{sha} refs/heads/main\n")
+            if arguments[0] == "show-ref":
+                return mock.Mock(returncode=0, stdout="")
+            if arguments[0] == "for-each-ref":
+                return mock.Mock(returncode=0, stdout="aaa refs/heads/main\n")
+            return mock.Mock(returncode=0, stdout="")
+
+        runner = mock.Mock()
+        runner.run.side_effect = git_result
+        resolver = mock.Mock(side_effect=choices)
+        state = MigrationState()
+        service = MigrationService(
+            state,
+            github_factory=mock.Mock(side_effect=[source_api, destination_api]),
+            git=runner,
+            conflict_resolver=resolver,
+        )
+        service.execute(
+            CopyRequest(
+                "source-token",
+                "destination-token",
+                "\n".join(names),
+                dry_run=dry_run,
+            )
+        )
+        return state, runner, resolver, destination_api
+
+    def test_each_drifted_destination_is_asked_about_one_at_a_time(self):
+        state, runner, resolver, destination_api = (
+            self._drifted_destination_service(
+                ["first", "second"], ["overwrite", "skip"]
+            )
+        )
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "complete", snapshot["error"])
+        self.assertEqual(snapshot["completed"], 2)
+        self.assertEqual(
+            [call.args for call in resolver.call_args_list],
+            [
+                ("first", "DestinationUser/first"),
+                ("second", "DestinationUser/second"),
+            ],
+        )
+        pushes = [
+            call.args[0]
+            for call in runner.run.call_args_list
+            if call.args[0][0] == "push"
+        ]
+        first_url = "https://github.com/DestinationUser/first.git"
+        refspecs = ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
+        self.assertEqual(
+            pushes,
+            [
+                ["push", "--force", first_url, *refspecs],
+                ["push", "--force", "--prune", first_url, *refspecs],
+            ],
+        )
+        self.assertFalse(
+            any("--mirror" in arguments for arguments in pushes)
+        )
+        destination_api.create_repository.assert_not_called()
+        update_calls = destination_api.update_repository.call_args_list
+        self.assertEqual(
+            update_calls[0],
+            mock.call("DestinationUser", "first", archived=False),
+        )
+        self.assertIn(
+            mock.call("DestinationUser", "first", default_branch="main"),
+            update_calls,
+        )
+        self.assertTrue(
+            all(call.args[1] == "first" for call in update_calls)
+        )
+        self.assertTrue(
+            any("Skipping DestinationUser/second" in line for line in snapshot["logs"])
+        )
+
+    def test_stop_choice_ends_the_run_before_anything_is_pushed(self):
+        state, runner, _resolver, destination_api = (
+            self._drifted_destination_service(["first"], ["stop"])
+        )
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "failed")
+        self.assertIn("stopped at DestinationUser/first", snapshot["error"])
+        self.assertFalse(
+            any(call.args[0][0] == "push" for call in runner.run.call_args_list)
+        )
+        destination_api.update_repository.assert_not_called()
+
+    def test_dry_run_reports_drift_without_asking(self):
+        state, _runner, resolver, _destination_api = (
+            self._drifted_destination_service(["first"], [], dry_run=True)
+        )
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "dry-run-complete")
+        resolver.assert_not_called()
+        self.assertTrue(
+            any("a real run will ask" in line for line in snapshot["logs"])
+        )
+
+
 class MigrationStateTests(unittest.TestCase):
     def test_public_snapshot_contains_progress_but_never_tokens(self):
         state = MigrationState()
@@ -728,6 +858,34 @@ class MigrationStateTests(unittest.TestCase):
         self.assertEqual(snapshot["source_owner"], "SourceUser")
         self.assertNotIn("source_token", snapshot)
         self.assertNotIn("destination_token", snapshot)
+
+    def test_question_waits_for_a_matching_answer(self):
+        state = MigrationState()
+        state.reserve()
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(state.ask("project", "Dest/project"))
+        )
+        worker.start()
+        for _ in range(200):
+            if state.snapshot()["decision"]:
+                break
+            threading.Event().wait(0.01)
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "needs-decision")
+        self.assertEqual(
+            snapshot["decision"],
+            {"repository": "project", "destination": "Dest/project"},
+        )
+        with self.assertRaises(ValidationError):
+            state.answer("other", "skip")
+        with self.assertRaises(ValidationError):
+            state.answer("project", "delete")
+        state.answer("project", "skip")
+        worker.join(timeout=2)
+
+        self.assertEqual(result, ["skip"])
+        self.assertIsNone(state.snapshot()["decision"])
 
     def test_reservation_prevents_a_second_job_during_token_validation(self):
         state = MigrationState()

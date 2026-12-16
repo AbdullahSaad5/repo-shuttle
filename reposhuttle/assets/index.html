@@ -649,6 +649,22 @@
 
     .button.secondary:hover { border-color: var(--line-strong); background: #202328; }
 
+    .decision {
+      margin: 18px 0 0;
+      padding: 16px;
+      border: 1px solid #74404a;
+      border-radius: 12px;
+      background: var(--danger-soft);
+    }
+
+    .decision[hidden] { display: none; }
+    .decision-title { margin: 0 0 6px; font-weight: 760; }
+    .decision-title code { color: var(--ink); }
+    .decision p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+    .decision-actions { display: flex; flex-wrap: wrap; gap: 9px; }
+    .button.danger { color: #2a0d12; background: var(--danger); }
+    .button.danger:hover { background: #ff97a0; }
+
     .run-panel {
       position: sticky;
       top: 16px;
@@ -1096,6 +1112,16 @@
             <div id="stageVerify" class="stage"><span class="stage-marker"></span>Verify</div>
           </div>
 
+          <div id="decisionPanel" class="decision" role="alertdialog" aria-labelledby="decisionTitle" hidden>
+            <div id="decisionTitle" class="decision-title"><code id="decisionRepository"></code> already exists with different branches or tags</div>
+            <p>Overwrite replaces its branches and tags with the source’s and deletes any extra ones. This cannot be undone. Skip leaves it as it is and moves on to the next repository.</p>
+            <div class="decision-actions">
+              <button id="decisionOverwrite" class="button danger" type="button">Overwrite</button>
+              <button id="decisionSkip" class="button secondary" type="button">Skip</button>
+              <button id="decisionStop" class="button secondary" type="button">Stop run</button>
+            </div>
+          </div>
+
           <div class="terminal">
             <div class="terminal-header">
               <span>Live output</span>
@@ -1174,6 +1200,7 @@
         idle: -1,
         validating: 0,
         preflight: 0,
+        'needs-decision': 0,
         cloning: 1,
         'fetching-lfs': 1,
         archiving: 2,
@@ -1293,6 +1320,35 @@
       }
     }
 
+    let pendingDecision = '';
+
+    function showDecision(decision) {
+      const repository = decision ? decision.repository : '';
+      if (repository === pendingDecision) return;
+      pendingDecision = repository;
+      $('decisionPanel').hidden = !decision;
+      if (!decision) return;
+      $('decisionRepository').textContent = decision.destination;
+      document.querySelectorAll('.decision-actions .button').forEach(button => button.disabled = false);
+      $('decisionPanel').scrollIntoView({block: 'nearest', behavior: 'smooth'});
+      $('decisionSkip').focus({preventScroll: true});
+    }
+
+    async function decide(choice) {
+      clearError();
+      document.querySelectorAll('.decision-actions .button').forEach(button => button.disabled = true);
+      try {
+        await api('/api/decision', {
+          method: 'POST',
+          body: JSON.stringify({repository: pendingDecision, choice})
+        });
+        await poll();
+      } catch (error) {
+        showError(error.message);
+        document.querySelectorAll('.decision-actions .button').forEach(button => button.disabled = false);
+      }
+    }
+
     async function poll() {
       try {
         const state = await api('/api/status');
@@ -1307,6 +1363,7 @@
         $('logs').textContent = state.logs.length ? state.logs.join('\n') : 'Waiting to begin…';
         $('logs').scrollTop = $('logs').scrollHeight;
         $('startButton').disabled = state.running;
+        showDecision(state.decision);
         if (state.error) showError(state.error);
       } catch (error) {
         showError(error.message);
@@ -1331,6 +1388,9 @@
     $('browseDirectoryButton').addEventListener('click', browseDirectory);
     $('startButton').addEventListener('click', start);
     $('saveListButton').addEventListener('click', saveList);
+    $('decisionOverwrite').addEventListener('click', () => decide('overwrite'));
+    $('decisionSkip').addEventListener('click', () => decide('skip'));
+    $('decisionStop').addEventListener('click', () => decide('stop'));
 
     updateRepositoryCount();
     updateStartLabel();

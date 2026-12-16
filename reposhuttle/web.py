@@ -141,6 +141,13 @@ class LocalRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json({"ok": True})
                 return
+            if self.path == "/api/decision":
+                self.app.state.answer(
+                    str(payload.get("repository", "")),
+                    str(payload.get("choice", "")),
+                )
+                self._send_json({"ok": True})
+                return
             if self.path != "/api/start":
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
@@ -201,7 +208,7 @@ class LocalServer(ThreadingHTTPServer):
         super().__init__(address, LocalRequestHandler)
         self.config = config
         self.state = state
-        self.migration = MigrationService(state)
+        self.migration = MigrationService(state, conflict_resolver=state.ask)
         self.request_key = secrets.token_urlsafe(32)
 
 

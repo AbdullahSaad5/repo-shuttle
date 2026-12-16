@@ -16,6 +16,8 @@ All notable changes follow the principles of Keep a Changelog.
   repository's default branch, without `.git` internals
 - Optional normal working copies checked out from every source repository's
   default branch
+- Per-repository overwrite/skip/stop prompt when an existing destination's
+  branches or tags differ from the source, plus `--overwrite` for CLI runs
 
 ### Changed
 

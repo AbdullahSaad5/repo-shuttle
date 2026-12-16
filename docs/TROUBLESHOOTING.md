@@ -34,8 +34,14 @@ Some organizations require administrator approval for fine-grained tokens.
 
 RepoShuttle compares all source and destination branch/tag refs. If they match,
 the repository is already current and the run skips it. If they differ, the
-tool never overwrites it. Remove the name from `repositories.txt`, choose a
-different destination account, or manually inspect the drift before retrying.
+run pauses and asks whether to overwrite it, skip it, or stop. Overwrite
+replaces its branches and tags with the source's and deletes extra ones. In
+non-interactive CLI runs, pass `--overwrite` or remove the name from
+`repositories.txt`.
+
+If an overwrite push is rejected, the destination probably has branch
+protection or rulesets that block force-pushes or branch deletion. Relax them
+for the copy, or skip that repository.
 
 ## Workflow files are rejected
 

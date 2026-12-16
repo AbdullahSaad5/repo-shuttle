@@ -14,6 +14,22 @@ from .migration import CopyRequest, MigrationService, MigrationState
 from .web import run_ui
 
 
+def ask_in_terminal(_repository: str, destination: str) -> str:
+    """Ask what to do with one destination whose refs differ."""
+    print(
+        f"\n{destination} already exists with different branches or tags.\n"
+        "  [o] overwrite: replace its branches and tags with the source's "
+        "(extra ones are deleted)\n"
+        "  [s] skip: leave it unchanged and continue\n"
+        "  [q] stop the run"
+    )
+    choices = {"o": "overwrite", "s": "skip", "q": "stop"}
+    while True:
+        answer = input("Choose o, s, or q: ").strip().lower()[:1]
+        if answer in choices:
+            return choices[answer]
+
+
 def run_cli(arguments: argparse.Namespace) -> int:
     require_dependencies()
     config = ConfigStore()
@@ -25,7 +41,8 @@ def run_cli(arguments: argparse.Namespace) -> int:
         repository_file = Path(arguments.file or config.repository_path)
         repository_text = repository_file.read_text(encoding="utf-8")
     state = MigrationState()
-    MigrationService(state).execute(
+    resolver = ask_in_terminal if sys.stdin.isatty() else None
+    MigrationService(state, conflict_resolver=resolver).execute(
         CopyRequest(
             source_token,
             destination_token,
@@ -35,6 +52,7 @@ def run_cli(arguments: argparse.Namespace) -> int:
             keep_local_zip=arguments.keep_local_zip,
             working_directory=arguments.working_directory,
             keep_working_copies=arguments.keep_working_copies,
+            overwrite_existing=arguments.overwrite,
         )
     )
     snapshot = state.snapshot()
@@ -72,6 +90,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-working-copies",
         action="store_true",
         help="keep normal checkouts of each source repository's default branch",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=(
+            "replace the branches and tags of every existing destination "
+            "that differs from the source, without asking"
+        ),
     )
     return parser
 

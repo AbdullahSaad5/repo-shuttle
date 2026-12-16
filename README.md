@@ -28,7 +28,8 @@ optional local ZIP archives.
   flags, and archived state
 - Supports a repository list file, direct CLI input, or all accessible repos
 - Skips existing destinations whose branch and tag refs already match
-- Refuses to overwrite an existing destination that has drifted
+- Asks, one repository at a time, whether to overwrite or skip an existing
+  destination that has drifted
 - Verifies every destination branch and tag after copying
 - Lets you choose the folder used for temporary repository mirrors
 - Can keep checked-out source files from every default branch in one local ZIP
@@ -134,7 +135,18 @@ See [Token permissions](docs/TOKEN_PERMISSIONS.md) for details.
 Runs are idempotent: repeating the same selection compares every source and
 destination branch/tag ref, skips repositories that are already current, and
 creates no duplicate ZIP or working-copy output when everything matches. If an
-existing destination differs, RepoShuttle stops instead of overwriting it.
+existing destination differs, the run pauses and asks about that repository:
+
+- **Overwrite** force-pushes the source's branches and tags and deletes any
+  destination branch or tag the source doesn't have. This cannot be undone.
+- **Skip** leaves it unchanged and moves on.
+- **Stop run** ends the run before anything is copied.
+
+Every question is asked during preflight, before any repository is copied.
+**Preflight only** lists the repositories that differ without asking.
+In CLI mode the same question appears in the terminal; pass `--overwrite` to
+overwrite every differing destination without asking. Without a terminal and
+without `--overwrite`, the run stops at the first differing destination.
 
 The UI never returns saved token values to the browser. Password fields are
 cleared after the job begins. When a working folder is selected, RepoShuttle
