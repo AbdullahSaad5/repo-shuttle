@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from .errors import CopierError, ValidationError
+from .errors import CopierError, RunStopped, ValidationError
 from .git import GitRunner
 from .github import GitHubClient
 
@@ -182,6 +182,16 @@ class MigrationState:
             self._answer = choice
             self._decided.notify_all()
 
+    def finish_with_errors(self, message: str) -> None:
+        with self._lock:
+            self._data.update(
+                running=False,
+                phase="completed-with-errors",
+                current="",
+                error=message,
+                decision=None,
+            )
+
     def fail(self, message: str) -> None:
         with self._lock:
             self._data.update(
@@ -255,7 +265,7 @@ class MigrationService:
         self.state.log(f"Destination account: {destination_owner}")
         self.state.log(f"Preflighting {len(repositories)} repositories")
 
-        metadata_by_name, repositories_to_copy, skipped, overwrites = (
+        metadata_by_name, repositories_to_copy, skipped, overwrites, failures = (
             self._preflight(
                 repositories,
                 source,
@@ -280,11 +290,19 @@ class MigrationService:
                 "from the source"
             )
         if request.dry_run:
+            if failures:
+                self._finish_with_failures(failures, destination_owner)
+                return
             self.state.log("Dry run passed. No repositories were created.")
             self.state.finish("dry-run-complete")
             return
         if not repositories_to_copy:
-            self.state.log("Everything is already current or skipped. No changes were made.")
+            if failures:
+                self._finish_with_failures(failures, destination_owner)
+                return
+            self.state.log(
+                "Everything is already current or skipped. No changes were made."
+            )
             self.state.finish()
             return
 
@@ -331,13 +349,23 @@ class MigrationService:
                 )
                 try:
                     for name in repositories_to_copy:
-                        self._copy_one(
-                            name,
-                            metadata_by_name[name],
-                            context,
-                            archive,
-                            overwrites.get(name),
-                        )
+                        try:
+                            self._copy_one(
+                                name,
+                                metadata_by_name[name],
+                                context,
+                                archive,
+                                overwrites.get(name),
+                            )
+                        except RunStopped:
+                            raise
+                        except Exception as error:
+                            failures[name] = str(error)
+                            self.state.log(
+                                f"FAILED {destination_owner}/{name}: {error}. "
+                                "Skipping it and continuing with the next "
+                                "repository"
+                            )
                         self.state.complete_one()
                 finally:
                     if archive:
@@ -353,8 +381,27 @@ class MigrationService:
             if partial_archive and partial_archive.exists():
                 partial_archive.unlink()
 
+        if failures:
+            self._finish_with_failures(failures, destination_owner)
+            return
         self.state.log("All requested repositories were copied successfully.")
         self.state.finish()
+
+    def _finish_with_failures(
+        self, failures: dict[str, str], destination_owner: str
+    ) -> None:
+        self.state.log(
+            f"Finished with {len(failures)} failed "
+            f"{'repository' if len(failures) == 1 else 'repositories'}; "
+            "everything else was processed:"
+        )
+        for name, reason in failures.items():
+            self.state.log(f"  - {destination_owner}/{name}: {reason}")
+        names = ", ".join(failures)
+        self.state.finish_with_errors(
+            f"{len(failures)} failed and were skipped: {names}. "
+            "See the live output for each reason; fix it and run again."
+        )
 
     def _prepare_working_directory(self, request: CopyRequest) -> Path | None:
         if request.working_directory is None:
@@ -410,12 +457,15 @@ class MigrationService:
         list[str],
         list[str],
         dict[str, dict[str, Any]],
+        dict[str, str],
     ]:
         """Classify each repository as new, already current, or to overwrite.
 
         A destination whose refs differ is overwritten when requested up
         front, otherwise the conflict resolver is asked about it, one
-        repository at a time. Without either, the run stops. Overwrite targets
+        repository at a time. Without either, that repository fails. A
+        repository that fails preflight is recorded in the returned failures
+        and skipped; the others continue. Overwrite targets
         map to the destination's current metadata, which the copy step needs
         (for example, to unarchive before pushing).
         """
@@ -424,82 +474,93 @@ class MigrationService:
         skipped: list[str] = []
         overwrites: dict[str, dict[str, Any]] = {}
         skipped_conflicts: list[str] = []
+        failures: dict[str, str] = {}
         for name in repositories:
             try:
-                metadata_by_name[name] = source.repository(source_owner, name)
-            except CopierError as error:
-                raise CopierError(
-                    f"cannot read {source_owner}/{name}: {error}"
-                ) from error
-            destination_exists = destination.repository_exists(
-                destination_owner, name
-            )
-            source_refs = self.git.run(
-                [
-                    "ls-remote",
-                    "--refs",
-                    f"https://github.com/{source_owner}/{name}.git",
-                    "refs/heads/*",
-                    "refs/tags/*",
-                ],
-                token=source_token,
-            )
-            if not destination_exists:
-                destination.validate_repository_creation(
-                    metadata_by_name[name].get("visibility", "private")
+                try:
+                    metadata_by_name[name] = source.repository(source_owner, name)
+                except CopierError as error:
+                    raise CopierError(
+                        f"cannot read {source_owner}/{name}: {error}"
+                    ) from error
+                destination_exists = destination.repository_exists(
+                    destination_owner, name
                 )
+                source_refs = self.git.run(
+                    [
+                        "ls-remote",
+                        "--refs",
+                        f"https://github.com/{source_owner}/{name}.git",
+                        "refs/heads/*",
+                        "refs/tags/*",
+                    ],
+                    token=source_token,
+                )
+                if not destination_exists:
+                    destination.validate_repository_creation(
+                        metadata_by_name[name].get("visibility", "private")
+                    )
+                    repositories_to_copy.append(name)
+                    continue
+                destination_refs = self.git.run(
+                    [
+                        "ls-remote",
+                        "--refs",
+                        f"https://github.com/{destination_owner}/{name}.git",
+                        "refs/heads/*",
+                        "refs/tags/*",
+                    ],
+                    token=destination_token,
+                )
+                if self._remote_refs(source_refs.stdout) == self._remote_refs(
+                    destination_refs.stdout
+                ):
+                    skipped.append(name)
+                    continue
+                full_name = f"{destination_owner}/{name}"
+                if overwrite_existing:
+                    choice = "overwrite"
+                elif self.conflict_resolver and dry_run:
+                    self.state.log(
+                        f"{full_name} differs from the source; a real run will ask "
+                        "whether to overwrite or skip it"
+                    )
+                    skipped_conflicts.append(name)
+                    continue
+                elif self.conflict_resolver:
+                    self.state.log(
+                        f"{full_name} already exists with different branches or "
+                        "tags; waiting for your decision"
+                    )
+                    choice = self.conflict_resolver(name, full_name)
+                else:
+                    raise CopierError(
+                        f"{full_name} already exists with different branch or tag "
+                        "refs; refusing to overwrite it. Rerun interactively to be "
+                        "asked, or pass --overwrite to replace its branches and tags"
+                    )
+                if choice == "stop":
+                    raise RunStopped(f"stopped at {full_name} by request")
+                if choice == "skip":
+                    self.state.log(f"Skipping {full_name}; left unchanged")
+                    skipped_conflicts.append(name)
+                    continue
+                if choice != "overwrite":
+                    raise CopierError(f"unknown choice for {full_name}: {choice}")
+                overwrites[name] = destination.repository(destination_owner, name)
                 repositories_to_copy.append(name)
-                continue
-            destination_refs = self.git.run(
-                [
-                    "ls-remote",
-                    "--refs",
-                    f"https://github.com/{destination_owner}/{name}.git",
-                    "refs/heads/*",
-                    "refs/tags/*",
-                ],
-                token=destination_token,
-            )
-            if self._remote_refs(source_refs.stdout) == self._remote_refs(
-                destination_refs.stdout
-            ):
-                skipped.append(name)
-                continue
-            full_name = f"{destination_owner}/{name}"
-            if overwrite_existing:
-                choice = "overwrite"
-            elif self.conflict_resolver and dry_run:
+            except RunStopped:
+                raise
+            except Exception as error:
+                metadata_by_name.pop(name, None)
+                failures[name] = str(error)
                 self.state.log(
-                    f"{full_name} differs from the source; a real run will ask "
-                    "whether to overwrite or skip it"
+                    f"FAILED preflight for {name}: {error}; "
+                    "skipping it and continuing"
                 )
-                skipped_conflicts.append(name)
-                continue
-            elif self.conflict_resolver:
-                self.state.log(
-                    f"{full_name} already exists with different branches or "
-                    "tags; waiting for your decision"
-                )
-                choice = self.conflict_resolver(name, full_name)
-            else:
-                raise CopierError(
-                    f"{full_name} already exists with different branch or tag "
-                    "refs; refusing to overwrite it. Rerun interactively to be "
-                    "asked, or pass --overwrite to replace its branches and tags"
-                )
-            if choice == "stop":
-                raise CopierError(f"stopped at {full_name} by request")
-            if choice == "skip":
-                self.state.log(f"Skipping {full_name}; left unchanged")
-                skipped_conflicts.append(name)
-                continue
-            if choice != "overwrite":
-                raise CopierError(f"unknown choice for {full_name}: {choice}")
-            overwrites[name] = destination.repository(destination_owner, name)
-            repositories_to_copy.append(name)
-        for _ in skipped_conflicts:
+        for _ in [*skipped_conflicts, *failures]:
             self.state.complete_one()
-        return metadata_by_name, repositories_to_copy, skipped, overwrites
+        return metadata_by_name, repositories_to_copy, skipped, overwrites, failures
 
     @staticmethod
     def _remote_refs(output: str) -> set[str]:

@@ -7,3 +7,7 @@ class CopierError(RuntimeError):
 
 class ValidationError(CopierError):
     """Invalid or unsafe user input."""
+
+
+class RunStopped(CopierError):
+    """The user chose to end the whole run."""

@@ -305,8 +305,12 @@ class MigrationServiceTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(state.snapshot()["phase"], "failed")
-        self.assertIn("effective OAuth scopes as none", state.snapshot()["error"])
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "completed-with-errors")
+        self.assertIn("private-project", snapshot["error"])
+        self.assertTrue(
+            any("effective OAuth scopes as none" in line for line in snapshot["logs"])
+        )
         runner.run.assert_called_once()
         destination_api.repository_exists.assert_called_once_with(
             "DestinationUser", "private-project"
@@ -537,7 +541,7 @@ class MigrationServiceTests(unittest.TestCase):
             commands,
         )
 
-    def test_second_source_git_failure_prevents_any_destination_creation(self):
+    def test_preflight_failure_skips_only_that_repository(self):
         source_api = mock.Mock()
         source_api.authenticated_user.return_value = "SourceUser"
         source_api.repository.return_value = {
@@ -550,11 +554,15 @@ class MigrationServiceTests(unittest.TestCase):
         destination_api.authenticated_user.return_value = "DestinationUser"
         destination_api.repository_exists.return_value = False
 
+        def git_result(arguments, **_kwargs):
+            if arguments[0] == "ls-remote" and "project-two" in arguments[2]:
+                raise CopierError("source Git access denied")
+            if arguments[0] == "show-ref":
+                return mock.Mock(returncode=1, stdout="")
+            return mock.Mock(returncode=0, stdout="")
+
         runner = mock.Mock()
-        runner.run.side_effect = [
-            mock.Mock(returncode=0, stdout=""),
-            CopierError("source Git access denied"),
-        ]
+        runner.run.side_effect = git_result
         state = MigrationState()
         service = MigrationService(
             state,
@@ -569,8 +577,11 @@ class MigrationServiceTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(state.snapshot()["phase"], "failed")
-        destination_api.create_repository.assert_not_called()
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "completed-with-errors")
+        self.assertIn("project-two", snapshot["error"])
+        self.assertNotIn("project-one", snapshot["error"])
+        destination_api.create_repository.assert_called_once()
 
     def test_nonempty_repository_runs_lfs_and_mirror_steps_in_order(self):
         source_api = mock.Mock()
@@ -714,8 +725,14 @@ class MigrationServiceTests(unittest.TestCase):
 
         service.execute(CopyRequest("source-token", "destination-token", "project"))
 
-        self.assertEqual(state.snapshot()["phase"], "failed")
-        self.assertIn("different branch or tag refs", state.snapshot()["error"])
+        self.assertEqual(state.snapshot()["phase"], "completed-with-errors")
+        self.assertIn("1 failed and were skipped: project", state.snapshot()["error"])
+        self.assertTrue(
+            any(
+                "different branch or tag refs" in line
+                for line in state.snapshot()["logs"]
+            )
+        )
         destination_api.create_repository.assert_not_called()
 
 
@@ -832,6 +849,50 @@ class MigrationServiceTests(unittest.TestCase):
         )
         destination_api.update_repository.assert_not_called()
 
+    def test_failed_repository_is_skipped_and_the_rest_are_copied(self):
+        source_api = mock.Mock()
+        source_api.authenticated_user.return_value = "SourceUser"
+        source_api.repository.side_effect = lambda _owner, name: {
+            "name": name,
+            "visibility": "private",
+            "default_branch": "main",
+        }
+        destination_api = mock.Mock()
+        destination_api.authenticated_user.return_value = "DestinationUser"
+        destination_api.repository_exists.return_value = False
+
+        def git_result(arguments, **_kwargs):
+            if arguments[:2] == ["push", "--mirror"] and "blocked" in arguments[2]:
+                raise CopierError("GitHub push protection blocked the push")
+            if arguments[0] == "show-ref":
+                return mock.Mock(returncode=0, stdout="")
+            if arguments[0] in ("for-each-ref", "ls-remote"):
+                return mock.Mock(returncode=0, stdout="abc refs/heads/main\n")
+            return mock.Mock(returncode=0, stdout="")
+
+        runner = mock.Mock()
+        runner.run.side_effect = git_result
+        state = MigrationState()
+        service = MigrationService(
+            state,
+            github_factory=mock.Mock(side_effect=[source_api, destination_api]),
+            git=runner,
+        )
+        service.execute(
+            CopyRequest("source-token", "destination-token", "blocked\nfine")
+        )
+
+        snapshot = state.snapshot()
+        self.assertEqual(snapshot["phase"], "completed-with-errors")
+        self.assertFalse(snapshot["running"])
+        self.assertEqual(snapshot["completed"], 2)
+        self.assertIn("blocked", snapshot["error"])
+        self.assertNotIn("fine", snapshot["error"])
+        self.assertTrue(
+            any("Verified https://github.com/DestinationUser/fine" in line
+                for line in snapshot["logs"])
+        )
+
     def test_dry_run_reports_drift_without_asking(self):
         state, _runner, resolver, _destination_api = (
             self._drifted_destination_service(["first"], [], dry_run=True)
@@ -858,6 +919,28 @@ class MigrationStateTests(unittest.TestCase):
         self.assertEqual(snapshot["source_owner"], "SourceUser")
         self.assertNotIn("source_token", snapshot)
         self.assertNotIn("destination_token", snapshot)
+
+    def test_push_protection_failure_explains_the_fix(self):
+        result = subprocess.CompletedProcess(
+            ["git"],
+            1,
+            stdout=(
+                "remote: error: GH013: Repository rule violations found\n"
+                "remote: - Push cannot contain secrets\n"
+                " ! [remote rejected] main -> main\n"
+            ),
+        )
+        message = GitRunner._failure_message(result)
+        self.assertIn("push protection", message)
+        self.assertIn("unblock-secret", message)
+
+        other = subprocess.CompletedProcess(
+            ["git"], 128, stdout="fatal: repository not found\n"
+        )
+        self.assertEqual(
+            GitRunner._failure_message(other),
+            "Git command failed with exit code 128: fatal: repository not found",
+        )
 
     def test_question_waits_for_a_matching_answer(self):
         state = MigrationState()

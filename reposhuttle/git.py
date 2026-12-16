@@ -56,10 +56,29 @@ class GitRunner:
         for line in result.stdout.rstrip().splitlines():
             self.logger(line)
         if check and result.returncode != 0:
-            raise CopierError(
-                f"Git command failed with exit code {result.returncode}"
-            )
+            raise CopierError(self._failure_message(result))
         return result
+
+    @staticmethod
+    def _failure_message(result: subprocess.CompletedProcess[str]) -> str:
+        output = result.stdout
+        if "GH013" in output and "secret" in output.lower():
+            return (
+                "GitHub push protection blocked the push because this "
+                "repository's history contains a secret. Allow it with the "
+                "unblock-secret links in the log, or turn off push protection "
+                "for the destination account, then run again"
+            )
+        detail = next(
+            (
+                line.strip()
+                for line in reversed(output.splitlines())
+                if line.strip().startswith(("fatal:", "error:", "! ["))
+            ),
+            "",
+        )
+        message = f"Git command failed with exit code {result.returncode}"
+        return f"{message}: {detail}" if detail else message
 
 
 def dependency_status() -> dict[str, str | bool]:

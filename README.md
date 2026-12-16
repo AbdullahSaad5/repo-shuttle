@@ -146,7 +146,12 @@ Every question is asked during preflight, before any repository is copied.
 **Preflight only** lists the repositories that differ without asking.
 In CLI mode the same question appears in the terminal; pass `--overwrite` to
 overwrite every differing destination without asking. Without a terminal and
-without `--overwrite`, the run stops at the first differing destination.
+without `--overwrite`, a differing destination is reported as failed.
+
+If one repository fails (preflight, push, LFS, or verification), it is skipped
+and the run continues with the rest. The run ends as **completed with errors**
+and lists every failed repository with its reason, so you can fix them and
+run again. Repositories that already match are skipped on the rerun.
 
 The UI never returns saved token values to the browser. Password fields are
 cleared after the job begins. When a working folder is selected, RepoShuttle

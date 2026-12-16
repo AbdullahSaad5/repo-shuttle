@@ -1209,7 +1209,8 @@
         'pushing-lfs': 2,
         verifying: 3,
         'checking-out': 3,
-        complete: 4
+        complete: 4,
+        'completed-with-errors': 4
       };
       const activeIndex = order[phase] ?? -1;
       stages.forEach((stage, index) => {
@@ -1221,7 +1222,7 @@
     function setStatus(phase, running) {
       const badge = $('statusBadge');
       badge.classList.remove('running', 'complete', 'failed');
-      if (phase === 'failed') badge.classList.add('failed');
+      if (phase === 'failed' || phase === 'completed-with-errors') badge.classList.add('failed');
       else if (phase === 'complete') badge.classList.add('complete');
       else if (running) badge.classList.add('running');
       $('phase').textContent = phase.replaceAll('-', ' ');

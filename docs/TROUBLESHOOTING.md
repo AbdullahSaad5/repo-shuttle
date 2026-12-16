@@ -43,6 +43,20 @@ If an overwrite push is rejected, the destination probably has branch
 protection or rulesets that block force-pushes or branch deletion. Relax them
 for the copy, or skip that repository.
 
+## Push declined: "Push cannot contain secrets" (GH013)
+
+GitHub push protection found a credential, such as a cloud service-account
+key, somewhere in the repository's history. RepoShuttle copies history
+unchanged, so it can't drop the secret. Do one of these, then run again:
+
+- Open each `unblock-secret` link from the log while signed into the
+  destination account and allow the secret.
+- Or turn off **Push protection for yourself** for the destination account at
+  <https://github.com/settings/security_analysis>, then turn it back on after
+  the copy.
+
+Either way, treat the secret as leaked: revoke it and issue a new one.
+
 ## Workflow files are rejected
 
 Give the destination fine-grained token Workflows read/write permission. For a
